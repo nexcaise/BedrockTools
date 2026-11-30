@@ -11,24 +11,51 @@
 #include <vector>
 
 // ---- Sumber ping -----------------------------------------------------------------------------
-// RakNet  : RakNetConnector::mAvgPing (int, ms). Connector RakNet yang menganggur melaporkan 0 / tidak
-//           diperbarui, jadi pada server NetherNet (WebRTC) nilainya tidak valid.
-// NetherNet: WebRTCNetworkPeer::getNetworkStatus() -> NetworkStatus{ mLoad@0, mCurrentPing@8, mAveragePing@0x10 } (int64 ms).
-// Ping RakNet dipakai bila valid; jika tidak valid, jatuh ke ping NetherNet.
+// RakNet   : RakNetConnector::mAvgPing (int, ms). Connector RakNet yang menganggur melaporkan 0 / tidak
+//            diperbarui, jadi pada server NetherNet (WebRTC) nilainya tidak valid.
+// NetherNet: WebRTCNetworkPeer (LeviLamina: mc/network/WebRTCNetworkPeer.h, NetworkPeer.h).
+//
+// Layout dihitung ulang untuk Android arm64-v8a (Itanium ABI, LP64). LeviLamina dibuat dari PDB MSVC,
+// jadi hanya yang bebas-STL / bebas-ABI yang dipakai apa adanya:
+//
+//   NetworkPeer::NetworkStatus (semua tipe primitif -> offset sama di MSVC dan arm64):
+//     +0x00 mLoad(int)  +0x08 mCurrentPing(i64 ms)  +0x10 mAveragePing(i64 ms)  +0x18 mApproximateMaxBps
+//     +0x1C mCurrentPacketLoss  +0x20 mAveragePacketLoss  +0x28 mTotalBytesReceived  +0x30 mTotalBytesSent
+//     +0x38 mCurrentBytesSendBuffer  +0x40 mICEState  +0x44 mUsingRelays   sizeof = 0x48
+//   WebRTCNetworkPeer (ukuran anggota dari header; shared_ptr=16, variant NetworkID=24 -> sama di libc++):
+//     +0x00 vptr  +0x08 mPeer(shared_ptr)  +0x18 mNetherNetConnector(24)  +0x30 mPeerId(24)
+//     +0x48 mSessionId  +0x50 mIsLan  +0x58 mNetherNetNetworkStatus(WebRtcNetworkStatus, 80)
+//     -> mCurrentPing @0x60, mAveragePing @0x68
+//
+// Vtable Itanium: destruktor memakai 2 slot (D1, D0) sedangkan MSVC hanya 1, jadi indeks MSVC + 1:
+//   [0]~D1 [1]~D0 [2]sendPacket [3]getNetworkStatus [4]update [5]flush [6]isLocal [7]isEncrypted [8]isLan [9]_receivePacket
+// getNetworkStatus() mengembalikan struct 0x48 byte -> arm64 memakai x8 sebagai alamat hasil (sret), `this` di x0.
+// (diverifikasi dengan clang --target=aarch64-linux-android: getNetworkStatus = vtable+0x18, update = vtable+0x20)
 namespace {
 using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t kGetNetworkStatusSlot = 3;        // WebRTCNetworkPeer vtable: [~D1, ~D0, sendPacket, getNetworkStatus, update]
+constexpr std::size_t kGetNetworkStatusSlot = 3;
+constexpr std::size_t kStatusCurrentPingOffset = 0x08;
 constexpr std::size_t kStatusAveragePingOffset = 0x10;
+constexpr std::size_t kPeerNetworkStatusOffset = 0x58;  // WebRTCNetworkPeer::mNetherNetNetworkStatus
 constexpr long long kNetherNetReadIntervalMs = 250;
 constexpr long long kFreshMs = 1500;                    // update berhenti -> sumber dianggap tidak aktif
 constexpr long long kMaxValidPingMs = 10000;
 
-struct NetworkStatusBuffer { alignas(8) unsigned char data[128]; };  // > 16 byte -> dikembalikan lewat x8 (sret)
+struct NetworkStatusBuffer { alignas(8) unsigned char data[0x80]; };  // sizeof(NetworkStatus)=0x48; sisa untuk keamanan
 using GetNetworkStatusFn = NetworkStatusBuffer (*)(void* peer);
 
 long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+bool validPing(long long v) { return v >= 0 && v <= kMaxValidPingMs; }
+
+// average bila sudah terisi (> 0), jika belum pakai ping saat ini.
+long long pickPing(long long average, long long current) {
+    if (validPing(average) && average > 0) return average;
+    if (validPing(current) && current > 0) return current;
+    return validPing(average) ? average : -1;
 }
 
 std::atomic<int> g_rakPing{-1};
@@ -61,7 +88,8 @@ static void _update_hook(void* _this) {
 }
 
 // WebRTCNetworkPeer::update() hanya dipanggil untuk peer NetherNet yang hidup.
-// Ping dibaca lewat virtual getNetworkStatus() (tidak bergantung pada offset member).
+// Ping utama dibaca lewat virtual getNetworkStatus(); sebagai pembanding/cadangan dibaca juga langsung
+// dari anggota mNetherNetNetworkStatus (+0x58). Bila vcall tidak masuk akal, pakai nilai anggota.
 static void _nn_update_hook(void* peer) {
     if (_nn_update_orig) {
         _nn_update_orig(peer);
@@ -72,12 +100,22 @@ static void _nn_update_hook(void* peer) {
     if (now - g_nnLastRead.load(std::memory_order_relaxed) < kNetherNetReadIntervalMs) return;
     g_nnLastRead.store(now, std::memory_order_relaxed);
 
+    long long ping = -1;
+
     auto** vtable = *reinterpret_cast<void***>(peer);
-    if (!vtable || !vtable[kGetNetworkStatusSlot]) return;
-    auto status = reinterpret_cast<GetNetworkStatusFn>(vtable[kGetNetworkStatusSlot])(peer);
-    const auto average = *reinterpret_cast<long long*>(status.data + kStatusAveragePingOffset);
-    if (average < 0 || average > kMaxValidPingMs) return;  // layout tidak cocok -> abaikan
-    g_nnPing.store(static_cast<int>(average), std::memory_order_release);
+    if (vtable && vtable[kGetNetworkStatusSlot]) {
+        const auto status = reinterpret_cast<GetNetworkStatusFn>(vtable[kGetNetworkStatusSlot])(peer);
+        ping = pickPing(*reinterpret_cast<const long long*>(status.data + kStatusAveragePingOffset),
+                        *reinterpret_cast<const long long*>(status.data + kStatusCurrentPingOffset));
+    }
+    if (ping < 0) {
+        const auto base = reinterpret_cast<std::uintptr_t>(peer) + kPeerNetworkStatusOffset;
+        ping = pickPing(*reinterpret_cast<const long long*>(base + kStatusAveragePingOffset),
+                        *reinterpret_cast<const long long*>(base + kStatusCurrentPingOffset));
+    }
+    if (ping < 0) return;  // layout tidak cocok -> abaikan
+
+    g_nnPing.store(static_cast<int>(ping), std::memory_order_release);
     g_nnStamp.store(now, std::memory_order_release);
 }
 
