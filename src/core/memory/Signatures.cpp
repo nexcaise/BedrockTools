@@ -163,7 +163,6 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::NoDisconnectAppResume, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 F3 03 00 AA ? ? ? 91 ? ? ? F9 41 03 80 52 A2 05 80 52 ? ? ? F8 ? ? ? ? ? ? ? 91 ? ? ? ?"},
     SignatureDefinition{SignatureId::NoDisconnectTrimMemory, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 ? ? ? F9 49 01 80 52 ? ? ? 91 22 00 80 52 ? ? ? F9 ? ? ? F9 E9 13 00 39 ? ? ? B9 ? ? ? ?"},
     SignatureDefinition{SignatureId::WebRtcPeerUpdate, "", "17WebRTCNetworkPeer", 4},
-    SignatureDefinition{SignatureId::ChunkRadiusUpdatedHandle, "", "31PacketHandlerDispatcherInstanceI24ChunkRadiusUpdatedPacketLb0EE", 2},
 }};
 }
 

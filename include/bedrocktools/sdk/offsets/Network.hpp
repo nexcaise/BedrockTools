@@ -9,6 +9,17 @@ namespace RakNetConnector {
 inline constexpr std::size_t mAvgPing = 0x108;
 }
 
+// NetherNet transport peer (WebRTCNetworkPeer : NetworkPeer).
+// mNetherNetNetworkStatus is a WebRtcNetworkStatus : NetworkPeer::NetworkStatus living at 0x58,
+// ping fields are std::chrono::milliseconds (int64).
+namespace WebRTCNetworkPeer {
+inline constexpr std::size_t mNetherNetNetworkStatus = 0x58;
+inline constexpr std::size_t mCurrentPing = 0x60;
+inline constexpr std::size_t mAveragePing = 0x68;
+inline constexpr std::size_t mStatusSampleCount = 0xA0;
+inline constexpr std::size_t UpdateVtableIndex = 4;
+}
+
 namespace Packet {
 inline constexpr std::size_t Size = 0x30;
 inline constexpr std::size_t mHandlerDispatcher = 0x20;

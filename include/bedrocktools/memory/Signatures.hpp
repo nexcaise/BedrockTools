@@ -161,7 +161,6 @@ enum class SignatureId : std::uint16_t {
     NoDisconnectAppResume,
     NoDisconnectTrimMemory,
     WebRtcPeerUpdate,
-    ChunkRadiusUpdatedHandle,
     Count
 };
 
