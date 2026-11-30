@@ -19,7 +19,9 @@ private:
     void applyPatch();
     
     bool m_patched = false;
-    void* m_patchTarget = nullptr;
+    void* m_patchTarget = nullptr;       // RakNetConnector::update
+    bool m_nnPatched = false;
+    void* m_nnPatchTarget = nullptr;     // WebRTCNetworkPeer::update (NetherNet)
     
     float hudPosX = 20.0f;
     float hudPosY = 140.0f;

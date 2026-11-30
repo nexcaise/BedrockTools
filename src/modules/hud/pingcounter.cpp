@@ -4,24 +4,93 @@
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
 
-static void (*_update_orig)(void* _this);
+// ---- Sumber ping -----------------------------------------------------------------------------
+// RakNet  : RakNetConnector::mAvgPing (int, ms). Connector RakNet yang menganggur melaporkan 0 / tidak
+//           diperbarui, jadi pada server NetherNet (WebRTC) nilainya tidak valid.
+// NetherNet: WebRTCNetworkPeer::getNetworkStatus() -> NetworkStatus{ mLoad@0, mCurrentPing@8, mAveragePing@0x10 } (int64 ms).
+// Ping RakNet dipakai bila valid; jika tidak valid, jatuh ke ping NetherNet.
+namespace {
+using Clock = std::chrono::steady_clock;
+
+constexpr std::size_t kGetNetworkStatusSlot = 3;        // WebRTCNetworkPeer vtable: [~D1, ~D0, sendPacket, getNetworkStatus, update]
+constexpr std::size_t kStatusAveragePingOffset = 0x10;
+constexpr long long kNetherNetReadIntervalMs = 250;
+constexpr long long kFreshMs = 1500;                    // update berhenti -> sumber dianggap tidak aktif
+constexpr long long kMaxValidPingMs = 10000;
+
+struct NetworkStatusBuffer { alignas(8) unsigned char data[128]; };  // > 16 byte -> dikembalikan lewat x8 (sret)
+using GetNetworkStatusFn = NetworkStatusBuffer (*)(void* peer);
+
+long long nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+std::atomic<int> g_rakPing{-1};
+std::atomic<long long> g_rakStamp{0};
+std::atomic<int> g_nnPing{-1};
+std::atomic<long long> g_nnStamp{0};
+std::atomic<long long> g_nnLastRead{0};
+
+bool isFresh(long long stamp, long long now) {
+    return stamp != 0 && now - stamp < kFreshMs;
+}
+}
+
+static void (*_update_orig)(void* _this) = nullptr;
+static void (*_nn_update_orig)(void* _peer) = nullptr;
 static PingCounterModule* g_pingMod = nullptr;
-static auto g_last_update_time = std::chrono::steady_clock::now();
 
 static void _update_hook(void* _this) {
     if (_update_orig) {
         _update_orig(_this);
     }
-    
-    if (g_pingMod && g_pingMod->enabled) {
+
+    if (g_pingMod && g_pingMod->enabled && _this) {
         int avgPing = *(int*)((uintptr_t)_this + bedrocktools::sdk::offsets::RakNetConnector::mAvgPing);
-        if (avgPing >= 0) {
-            g_pingMod->m_ping = avgPing;
-            g_last_update_time = std::chrono::steady_clock::now();
+        if (avgPing >= 0 && avgPing <= kMaxValidPingMs) {
+            g_rakPing.store(avgPing, std::memory_order_release);
+            g_rakStamp.store(nowMs(), std::memory_order_release);
         }
     }
+}
+
+// WebRTCNetworkPeer::update() hanya dipanggil untuk peer NetherNet yang hidup.
+// Ping dibaca lewat virtual getNetworkStatus() (tidak bergantung pada offset member).
+static void _nn_update_hook(void* peer) {
+    if (_nn_update_orig) {
+        _nn_update_orig(peer);
+    }
+
+    if (!peer || !g_pingMod || !g_pingMod->enabled) return;
+    const long long now = nowMs();
+    if (now - g_nnLastRead.load(std::memory_order_relaxed) < kNetherNetReadIntervalMs) return;
+    g_nnLastRead.store(now, std::memory_order_relaxed);
+
+    auto** vtable = *reinterpret_cast<void***>(peer);
+    if (!vtable || !vtable[kGetNetworkStatusSlot]) return;
+    auto status = reinterpret_cast<GetNetworkStatusFn>(vtable[kGetNetworkStatusSlot])(peer);
+    const auto average = *reinterpret_cast<long long*>(status.data + kStatusAveragePingOffset);
+    if (average < 0 || average > kMaxValidPingMs) return;  // layout tidak cocok -> abaikan
+    g_nnPing.store(static_cast<int>(average), std::memory_order_release);
+    g_nnStamp.store(now, std::memory_order_release);
+}
+
+// RakNet bila valid (> 0 dan masih diperbarui), jika tidak NetherNet bila masih hidup, jika tidak 0.
+static int resolvePing() {
+    const long long now = nowMs();
+    const int rak = g_rakPing.load(std::memory_order_acquire);
+    if (rak > 0 && isFresh(g_rakStamp.load(std::memory_order_acquire), now)) return rak;
+
+    const int nn = g_nnPing.load(std::memory_order_acquire);
+    if (nn >= 0 && isFresh(g_nnStamp.load(std::memory_order_acquire), now)) return nn;
+
+    return 0;
 }
 
 static float calcTextWidth(const std::string& text, float size) {
@@ -46,17 +115,25 @@ PingCounterModule::~PingCounterModule() {
 }
 
 void PingCounterModule::onInit() {
-    if (m_patchTarget) return;
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RaknetUpdate);
+    if (m_patchTarget || m_nnPatchTarget) return;
+    using bedrocktools::memory::SignatureId;
+    uintptr_t addr = bedrocktools::memory::resolve(SignatureId::RaknetUpdate);
     if (addr != 0) {
         m_patchTarget = (void*)addr;
+    }
+    uintptr_t nnAddr = bedrocktools::memory::resolve(SignatureId::WebRtcPeerUpdate);
+    if (nnAddr != 0) {
+        m_nnPatchTarget = (void*)nnAddr;
     }
 }
 
 void PingCounterModule::applyPatch() {
-    if (m_patched || !m_patchTarget) return;
-    bedrocktools::hooks::install(m_patchTarget, (void*)_update_hook, (void**)&_update_orig);
-    m_patched = true;
+    if (!m_patched && m_patchTarget) {
+        m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_update_hook, (void**)&_update_orig) != nullptr;
+    }
+    if (!m_nnPatched && m_nnPatchTarget) {
+        m_nnPatched = bedrocktools::hooks::install(m_nnPatchTarget, (void*)_nn_update_hook, (void**)&_nn_update_orig) != nullptr;
+    }
 }
 
 void PingCounterModule::onEnable() {
@@ -69,6 +146,7 @@ void PingCounterModule::onDisable() {
 void PingCounterModule::onFrame() {
     if (!enabled) return;
 
+    m_ping = resolvePing();
     std::string text = "Ping: " + std::to_string(m_ping) + " ms";
 
     std::vector<PLModMenu_DrawCommand> cmds;
