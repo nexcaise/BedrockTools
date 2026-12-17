@@ -9,6 +9,7 @@
 #include <bedrocktools/sdk/world/Actor.hpp>
 #include "core/memory/Hooks.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 #include <list>
@@ -59,24 +60,24 @@ static void s_debugTickCallback(void* _this) {
 
     g_debugMod->updateData(rotation.y, rotation.x, pos);
 
-    if (s_getBiome) {
-        uintptr_t dimension = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mDimension);
-        if (dimension) {
-            uintptr_t blockSource = *(uintptr_t*)(dimension + bedrocktools::sdk::offsets::Dimension::mBlockSource);
-            if (blockSource) {
-                BlockPos bp(pos.x, pos.y, pos.z);
-                void* biome = s_getBiome((void*)blockSource, &bp);
-                if (biome) {
-                    std::string* biomeNamePtr = (std::string*)((uintptr_t)biome + bedrocktools::sdk::offsets::Biome::mHash + 8);
-                    if (biomeNamePtr && !biomeNamePtr->empty()) {
-                        g_debugMod->m_biomeName = *biomeNamePtr;
-                    } else {
-                        g_debugMod->m_biomeName = "Unknown";
-                    }
-                }
+    uintptr_t dimension = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mDimension);
+    uintptr_t blockSource = dimension
+        ? *(uintptr_t*)(dimension + bedrocktools::sdk::offsets::Dimension::mBlockSource) : 0;
+
+    if (s_getBiome && blockSource) {
+        BlockPos bp(pos.x, pos.y, pos.z);
+        void* biome = s_getBiome((void*)blockSource, &bp);
+        if (biome) {
+            std::string* biomeNamePtr = (std::string*)((uintptr_t)biome + bedrocktools::sdk::offsets::Biome::mHash + 8);
+            if (biomeNamePtr && !biomeNamePtr->empty()) {
+                g_debugMod->m_biomeName = *biomeNamePtr;
+            } else {
+                g_debugMod->m_biomeName = "Unknown";
             }
         }
     }
+
+    g_debugMod->updateBlockEntities((void*)blockSource, pos);
 }
 
 using GetRuntimeActorListFn = std::vector<void*> (*)(const bedrocktools::sdk::Level*);
@@ -118,6 +119,8 @@ static void s_levelDtorVtable0Hook(void* _this) {
         g_debugMod->m_worldName = "N/A";
         g_debugMod->m_level = nullptr;
         g_debugMod->m_entityCount = -1;
+        g_debugMod->m_blockEntityCount = -1;
+        g_debugMod->m_blockEntityChunkCount = -1;
         g_debugMod->m_worldTime = 0;
         g_debugMod->m_worldTimeValid = false;
     }
@@ -193,6 +196,26 @@ void DebugMenuModule::updateData(float yaw, float pitch, const bedrocktools::sdk
     } else {
         m_worldTimeValid = false;
     }
+}
+
+void DebugMenuModule::updateBlockEntities(void* blockSource, const bedrocktools::sdk::Vec3& pos) {
+    if (!m_showBlockEntities || !blockSource) {
+        m_blockEntityCount = -1;
+        m_blockEntityChunkCount = -1;
+        return;
+    }
+    // The player tick runs at 20 Hz; refreshing twice per second is plenty.
+    if (m_beTickCounter++ % 10 != 0) return;
+
+    m_beCounter.setManualOffset(m_blockEntityOffset);
+    const bedrocktools::sdk::ChunkPos center{
+        static_cast<int>(std::floor(pos.x / 16.f)),
+        static_cast<int>(std::floor(pos.z / 16.f))};
+    const int radius = std::clamp(m_blockEntityRadius, 0, 64);
+    int chunkCount = -1;
+    m_blockEntityCount = m_beCounter.countArea(
+        static_cast<bedrocktools::sdk::BlockSource*>(blockSource), center, radius, &chunkCount);
+    m_blockEntityChunkCount = chunkCount;
 }
 
 void DebugMenuModule::onInit() {
@@ -431,8 +454,23 @@ void DebugMenuModule::onFrame() {
         if (m_entityCount >= 0) {
             snprintf(buf, sizeof(buf), "E: %d", m_entityCount);
             addLeft(buf);
-            addLeft("");
         }
+        if (m_showBlockEntities) {
+            using BeState = bedrocktools::sdk::blockentity::Counter::State;
+            if (m_blockEntityCount >= 0) {
+                snprintf(buf, sizeof(buf), "BE: %d", m_blockEntityCount);
+                addLeft(buf);
+                if (m_blockEntityChunkCount >= 0) {
+                    snprintf(buf, sizeof(buf), "BE Chunk: %d", m_blockEntityChunkCount);
+                    addLeft(buf);
+                }
+            } else if (m_beCounter.state() == BeState::Failed) {
+                addLeft("BE: N/A", 0xFFFF5050);
+            } else if (m_level) {
+                addLeft("BE: calibrating...", 0xFFAAAAAA);
+            }
+        }
+        if (m_entityCount >= 0 || m_showBlockEntities) addLeft("");
 
         snprintf(buf, sizeof(buf), "XYZ: %.1f / %.1f / %.1f", m_pos.x, m_pos.y, m_pos.z);
         addLeft(buf);
@@ -590,6 +628,10 @@ void DebugMenuModule::loadConfig(const nlohmann::json& j) {
 
     if (j.contains("showOverlay"))   m_showOverlay  = j["showOverlay"].get<bool>();
     if (j.contains("textScale"))     m_textScale    = j["textScale"].get<float>();
+
+    if (j.contains("showBlockEntities"))  m_showBlockEntities  = j["showBlockEntities"].get<bool>();
+    if (j.contains("blockEntityRadius"))  m_blockEntityRadius  = j["blockEntityRadius"].get<int>();
+    if (j.contains("blockEntityOffset"))  m_blockEntityOffset  = j["blockEntityOffset"].get<int>();
 }
 
 void DebugMenuModule::saveConfig(nlohmann::json& j) {
@@ -603,4 +645,8 @@ void DebugMenuModule::saveConfig(nlohmann::json& j) {
 
     j["showOverlay"]  = m_showOverlay;
     j["textScale"]    = m_textScale;
+
+    j["showBlockEntities"] = m_showBlockEntities;
+    j["blockEntityRadius"] = m_blockEntityRadius;
+    j["blockEntityOffset"] = m_blockEntityOffset;
 }

@@ -2,6 +2,7 @@
 
 #include "../Module.hpp"
 #include <bedrocktools/sdk/Types.hpp>
+#include "blockentityscan.hpp"
 #include <string>
 #include <chrono>
 
@@ -28,6 +29,16 @@ public:
     int   m_entityCount = -1;
     int   m_worldTime = 0;
     bool  m_worldTimeValid = false;
+
+    // Block Entity (BE) counter
+    void updateBlockEntities(void* blockSource, const bedrocktools::sdk::Vec3& pos);
+    bedrocktools::sdk::blockentity::Counter m_beCounter;
+    int   m_blockEntityCount = -1;        // total in scan radius, -1 = unknown
+    int   m_blockEntityChunkCount = -1;   // current chunk, -1 = unknown
+    int   m_beTickCounter = 0;
+    bool  m_showBlockEntities = true;
+    int   m_blockEntityRadius = 16;       // in chunks around the player
+    int   m_blockEntityOffset = -1;       // manual LevelChunk::mBlockEntities offset, -1 = auto
 
 public:
     bedrocktools::sdk::Vec3  m_lastPos = {0.f, 0.f, 0.f};
