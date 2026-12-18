@@ -2,6 +2,7 @@
 
 #include "../Module.hpp"
 #include <bedrocktools/sdk/Types.hpp>
+#include "actortype.hpp"
 #include "blockentityscan.hpp"
 #include <string>
 #include <chrono>
@@ -30,15 +31,21 @@ public:
     int   m_worldTime = 0;
     bool  m_worldTimeValid = false;
 
-    // Block Entity (BE) counter
+    // Block Entity (BE) statistics + nearest entity
     void updateBlockEntities(void* blockSource, const bedrocktools::sdk::Vec3& pos);
-    bedrocktools::sdk::blockentity::Counter m_beCounter;
-    int   m_blockEntityCount = -1;        // total in scan radius, -1 = unknown
-    int   m_blockEntityChunkCount = -1;   // current chunk, -1 = unknown
-    int   m_beTickCounter = 0;
+    void updateNearestEntity(void* localPlayer, const bedrocktools::sdk::Vec3& pos);
+    bedrocktools::sdk::blockentity::Scanner m_beScanner;
+    bedrocktools::sdk::actortype::Resolver  m_actorTypes;
     bool  m_showBlockEntities = true;
+    bool  m_showNearestEntity = true;
+    bool  m_showNearestBlockEntity = true;
     int   m_blockEntityRadius = 16;       // in chunks around the player
-    int   m_blockEntityOffset = -1;       // manual LevelChunk::mBlockEntities offset, -1 = auto
+
+    int   m_entityTick = 0;
+    int   m_nearestTick = 0;
+    bool  m_hasNearestEntity = false;
+    std::string m_nearestEntityName;
+    bedrocktools::sdk::Vec3 m_nearestEntityPos = {0.f, 0.f, 0.f};
 
 public:
     bedrocktools::sdk::Vec3  m_lastPos = {0.f, 0.f, 0.f};

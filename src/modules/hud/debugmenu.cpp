@@ -8,6 +8,7 @@
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/world/Actor.hpp>
 #include "core/memory/Hooks.hpp"
+#include "sdk/world/NearbyActors.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,6 +50,9 @@ struct BlockPos {
     }
 };
 
+using ActorIsPlayerFn = bool (*)(void*);
+static ActorIsPlayerFn s_actorIsPlayer = nullptr;
+
 static void s_debugTickCallback(void* _this) {
     if (!g_debugMod || !g_debugMod->enabled || !_this) return;
 
@@ -78,6 +82,7 @@ static void s_debugTickCallback(void* _this) {
     }
 
     g_debugMod->updateBlockEntities((void*)blockSource, pos);
+    g_debugMod->updateNearestEntity(_this, pos);
 }
 
 using GetRuntimeActorListFn = std::vector<void*> (*)(const bedrocktools::sdk::Level*);
@@ -119,8 +124,8 @@ static void s_levelDtorVtable0Hook(void* _this) {
         g_debugMod->m_worldName = "N/A";
         g_debugMod->m_level = nullptr;
         g_debugMod->m_entityCount = -1;
-        g_debugMod->m_blockEntityCount = -1;
-        g_debugMod->m_blockEntityChunkCount = -1;
+        g_debugMod->m_beScanner.reset();
+        g_debugMod->m_hasNearestEntity = false;
         g_debugMod->m_worldTime = 0;
         g_debugMod->m_worldTimeValid = false;
     }
@@ -187,8 +192,11 @@ void DebugMenuModule::updateData(float yaw, float pitch, const bedrocktools::sdk
         m_lastPos = pos;
     }
 
-    m_entityCount = m_level && s_getRuntimeActorList
-        ? static_cast<int>(s_getRuntimeActorList(static_cast<const bedrocktools::sdk::Level*>(m_level)).size()) : 0;
+    // The runtime actor list is returned by value (allocation + copy): refresh it only twice a second.
+    if (m_entityTick++ % 10 == 0) {
+        m_entityCount = m_level && s_getRuntimeActorList
+            ? static_cast<int>(s_getRuntimeActorList(static_cast<const bedrocktools::sdk::Level*>(m_level)).size()) : 0;
+    }
 
     if (m_level && m_timeChanger) {
         m_worldTime = m_timeChanger->getRealTime(m_level);
@@ -199,23 +207,47 @@ void DebugMenuModule::updateData(float yaw, float pitch, const bedrocktools::sdk
 }
 
 void DebugMenuModule::updateBlockEntities(void* blockSource, const bedrocktools::sdk::Vec3& pos) {
-    if (!m_showBlockEntities || !blockSource) {
-        m_blockEntityCount = -1;
-        m_blockEntityChunkCount = -1;
-        return;
-    }
-    // The player tick runs at 20 Hz; refreshing twice per second is plenty.
-    if (m_beTickCounter++ % 10 != 0) return;
+    if (!m_showBlockEntities && !m_showNearestBlockEntity) return;
+    m_beScanner.setRadius(m_blockEntityRadius);
+    m_beScanner.update(blockSource, pos);   // time-sliced: bounded work per tick
+}
 
-    m_beCounter.setManualOffset(m_blockEntityOffset);
-    const bedrocktools::sdk::ChunkPos center{
-        static_cast<int>(std::floor(pos.x / 16.f)),
-        static_cast<int>(std::floor(pos.z / 16.f))};
-    const int radius = std::clamp(m_blockEntityRadius, 0, 64);
-    int chunkCount = -1;
-    m_blockEntityCount = m_beCounter.countArea(
-        static_cast<bedrocktools::sdk::BlockSource*>(blockSource), center, radius, &chunkCount);
-    m_blockEntityChunkCount = chunkCount;
+void DebugMenuModule::updateNearestEntity(void* localPlayer, const bedrocktools::sdk::Vec3& pos) {
+    if (!m_showNearestEntity) { m_hasNearestEntity = false; return; }
+    if (m_nearestTick++ % 5 != 0) return;       // 4 Hz is plenty
+
+    constexpr float kRange = 64.f;
+    auto* self = static_cast<bedrocktools::sdk::Actor*>(localPlayer);
+
+    // Type 0 = no type filter. If this build treats 0 as "match nothing", fall back to mobs (0x100).
+    bedrocktools::sdk::Actor* nearest = nullptr;
+    float nearestD2 = 0.f;
+    for (const int type : {0, 0x100}) {
+        const bedrocktools::sdk::NearbyActors nearby{self, {kRange, kRange, kRange}, type};
+        const auto entries = nearby.entries();
+        // learn while the native list is alive (a few distinct actors per pass)
+        int learned = 0;
+        for (const auto& entry : entries) {
+            if (!entry.actor || entry.actor == self) continue;
+            if (!nearest || entry.distanceSquared < nearestD2) { nearest = entry.actor; nearestD2 = entry.distanceSquared; }
+            if (!m_actorTypes.ready() && !m_actorTypes.failed() && learned < 3) { m_actorTypes.learn(entry.actor); ++learned; }
+        }
+        if (nearest) {
+            m_nearestEntityPos = nearest->position();
+            if (s_actorIsPlayer && s_actorIsPlayer(nearest)) {
+                const auto& name = static_cast<bedrocktools::sdk::Player*>(nearest)->name();
+                m_nearestEntityName = "Player " + name;
+            } else {
+                auto id = m_actorTypes.identifier(nearest);
+                if (id.rfind("minecraft:", 0) == 0) id.erase(0, 10);
+                m_nearestEntityName = id.empty() ? std::string("Entity") : id;
+            }
+            m_hasNearestEntity = true;
+            break;
+        }
+    }
+    if (!nearest) m_hasNearestEntity = false;
+    (void)pos;
 }
 
 void DebugMenuModule::onInit() {
@@ -247,6 +279,15 @@ void DebugMenuModule::onInit() {
 
     s_installLevelHooks(this);
 
+    // Cache everything the per-tick code needs: never resolve / dlopen per chunk or per actor.
+    s_actorIsPlayer = reinterpret_cast<ActorIsPlayerFn>(
+        bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorIsPlayer));
+    bedrocktools::sdk::NearbyActors::initialize();
+    m_beScanner.init(
+        reinterpret_cast<bedrocktools::sdk::blockentity::Scanner::GetChunkFn>(
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceGetChunk)),
+        reinterpret_cast<bedrocktools::sdk::blockentity::Scanner::GetBlockFn>(
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceGetBlock)));
 }
 
 void DebugMenuModule::onEnable() {
@@ -455,22 +496,47 @@ void DebugMenuModule::onFrame() {
             snprintf(buf, sizeof(buf), "E: %d", m_entityCount);
             addLeft(buf);
         }
+        using BeState = bedrocktools::sdk::blockentity::Scanner::State;
+        const bool beUsable = m_beScanner.state() == BeState::Ready;
         if (m_showBlockEntities) {
-            using BeState = bedrocktools::sdk::blockentity::Counter::State;
-            if (m_blockEntityCount >= 0) {
-                snprintf(buf, sizeof(buf), "BE: %d", m_blockEntityCount);
+            if (m_beScanner.total() >= 0) {
+                snprintf(buf, sizeof(buf), "BE: %d", m_beScanner.total());
                 addLeft(buf);
-                if (m_blockEntityChunkCount >= 0) {
-                    snprintf(buf, sizeof(buf), "BE Chunk: %d", m_blockEntityChunkCount);
+                if (m_beScanner.chunkCount() >= 0) {
+                    snprintf(buf, sizeof(buf), "BE Chunk: %d", m_beScanner.chunkCount());
                     addLeft(buf);
                 }
-            } else if (m_beCounter.state() == BeState::Failed) {
+            } else if (m_beScanner.state() == BeState::Failed) {
                 addLeft("BE: N/A", 0xFFFF5050);
             } else if (m_level) {
-                addLeft("BE: calibrating...", 0xFFAAAAAA);
+                addLeft("BE: scanning...", 0xFFAAAAAA);
             }
         }
-        if (m_entityCount >= 0 || m_showBlockEntities) addLeft("");
+        bool anyNearest = false;
+        if (m_showNearestEntity && m_hasNearestEntity) {
+            const float dx = m_nearestEntityPos.x - m_pos.x;
+            const float dy = m_nearestEntityPos.y - m_pos.y;
+            const float dz = m_nearestEntityPos.z - m_pos.z;
+            snprintf(buf, sizeof(buf), "Nearest E: %s (%.1fm)", m_nearestEntityName.c_str(),
+                     std::sqrt(dx * dx + dy * dy + dz * dz));
+            addLeft(buf, 0xFFFFD27F);
+            anyNearest = true;
+        }
+        if (m_showNearestBlockEntity && beUsable && m_beScanner.nearest().valid) {
+            const auto& be = m_beScanner.nearest();
+            const float dx = be.pos.x + 0.5f - m_pos.x;
+            const float dy = be.pos.y + 0.5f - m_pos.y;
+            const float dz = be.pos.z + 0.5f - m_pos.z;
+            std::string name = be.name;
+            if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
+            snprintf(buf, sizeof(buf), "Nearest BE: %s (%.1fm)", name.c_str(),
+                     std::sqrt(dx * dx + dy * dy + dz * dz));
+            addLeft(buf, 0xFFFFD27F);
+            snprintf(buf, sizeof(buf), "  at %d %d %d", be.pos.x, be.pos.y, be.pos.z);
+            addLeft(buf, 0xFFC8B070);
+            anyNearest = true;
+        }
+        if (m_entityCount >= 0 || m_showBlockEntities || anyNearest) addLeft("");
 
         snprintf(buf, sizeof(buf), "XYZ: %.1f / %.1f / %.1f", m_pos.x, m_pos.y, m_pos.z);
         addLeft(buf);
@@ -629,9 +695,10 @@ void DebugMenuModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("showOverlay"))   m_showOverlay  = j["showOverlay"].get<bool>();
     if (j.contains("textScale"))     m_textScale    = j["textScale"].get<float>();
 
-    if (j.contains("showBlockEntities"))  m_showBlockEntities  = j["showBlockEntities"].get<bool>();
-    if (j.contains("blockEntityRadius"))  m_blockEntityRadius  = j["blockEntityRadius"].get<int>();
-    if (j.contains("blockEntityOffset"))  m_blockEntityOffset  = j["blockEntityOffset"].get<int>();
+    if (j.contains("showBlockEntities"))       m_showBlockEntities       = j["showBlockEntities"].get<bool>();
+    if (j.contains("showNearestEntity"))       m_showNearestEntity       = j["showNearestEntity"].get<bool>();
+    if (j.contains("showNearestBlockEntity"))  m_showNearestBlockEntity  = j["showNearestBlockEntity"].get<bool>();
+    if (j.contains("blockEntityRadius"))       m_blockEntityRadius       = std::clamp(j["blockEntityRadius"].get<int>(), 1, 32);
 }
 
 void DebugMenuModule::saveConfig(nlohmann::json& j) {
@@ -646,7 +713,8 @@ void DebugMenuModule::saveConfig(nlohmann::json& j) {
     j["showOverlay"]  = m_showOverlay;
     j["textScale"]    = m_textScale;
 
-    j["showBlockEntities"] = m_showBlockEntities;
-    j["blockEntityRadius"] = m_blockEntityRadius;
-    j["blockEntityOffset"] = m_blockEntityOffset;
+    j["showBlockEntities"]      = m_showBlockEntities;
+    j["showNearestEntity"]      = m_showNearestEntity;
+    j["showNearestBlockEntity"] = m_showNearestBlockEntity;
+    j["blockEntityRadius"]      = m_blockEntityRadius;
 }

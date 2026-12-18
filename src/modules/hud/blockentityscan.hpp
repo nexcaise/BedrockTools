@@ -1,238 +1,324 @@
 #pragma once
 
-// Block Entity (BE) counter for the Debug Menu.
+// Block Entity (BE) statistics for the Debug Menu: total count around the player,
+// count in the current chunk, and the nearest BE (type + position).
 //
-// LevelChunk::mBlockEntities is a LevelChunkBlockActorStorage whose first real
-// member is an unordered_map<ChunkBlockPos, shared_ptr<BlockActor>> (mMap).
-// BE count of a chunk == mMap.size().
+// LevelChunk::mBlockEntities is a LevelChunkBlockActorStorage whose first real member is an
+// unordered_map<ChunkBlockPos, shared_ptr<BlockActor>> (mMap):
+//     BE count of a chunk     == mMap.size()
+//     key of every BE         == ChunkBlockPos { u8 x, u8 z, i16 y(relative to min height) }
+// so the world position of every BE can be derived from the map key alone.
 //
-// The offset of mBlockEntities differs between game versions / platforms and the
-// Android (libc++) layout is not the same as the MSVC layout in LeviLamina, so the
-// offset is calibrated at runtime by looking for the unmistakable shape of
-// LevelChunkBlockActorStorage in a few loaded chunks (see isStorageAt()).
+// Performance notes
+//  * The offset of mBlockEntities is calibrated once at runtime (<= 1 chunk per tick).
+//  * Afterwards a sweep over the surrounding chunks is time-sliced (kChunksPerTick per tick),
+//    ordered nearest-first, and reads memory directly (no syscalls).
+//  * The nearest-BE search only walks chunks that can still contain something closer.
+//  * Function pointers are cached by the caller (never resolve per chunk).
+
+#include "safememory.hpp"
 
 #include <bedrocktools/sdk/Types.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
-#include <bedrocktools/sdk/world/Chunk.hpp>
+#include <bedrocktools/sdk/render/Block.hpp>
 #include <bedrocktools/sdk/world/BlockSource.hpp>
+#include <bedrocktools/sdk/world/Chunk.hpp>
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <iterator>
-#include <unistd.h>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace bedrocktools::sdk::blockentity {
 
-// Fault-tolerant memory read: write() to a pipe fails with EFAULT instead of
-// crashing when the source range is not mapped.
-class SafeReader {
+class Scanner {
 public:
-    SafeReader() {
-        if (pipe(mFds) == 0) {
-            mOk = true;
-            fcntl(mFds[0], F_SETFL, O_NONBLOCK);
-            fcntl(mFds[1], F_SETFL, O_NONBLOCK);
-        }
-    }
-    ~SafeReader() {
-        if (mOk) { close(mFds[0]); close(mFds[1]); }
-    }
-    SafeReader(const SafeReader&) = delete;
-    SafeReader& operator=(const SafeReader&) = delete;
-
-    bool read(const void* address, void* out, std::size_t size) {
-        if (!mOk || !address || !out || size == 0 || size > kMaxChunk) return false;
-        const auto written = ::write(mFds[1], address, size);
-        if (written != static_cast<ssize_t>(size)) {
-            drain();
-            return false;
-        }
-        std::size_t got = 0;
-        auto* dst = static_cast<std::uint8_t*>(out);
-        while (got < size) {
-            const auto n = ::read(mFds[0], dst + got, size - got);
-            if (n <= 0) { drain(); return false; }
-            got += static_cast<std::size_t>(n);
-        }
-        return true;
-    }
-
-private:
-    static constexpr std::size_t kMaxChunk = 4096;
-
-    void drain() {
-        std::uint8_t sink[256];
-        while (::read(mFds[0], sink, sizeof(sink)) > 0) {}
-    }
-
-    int  mFds[2] = {-1, -1};
-    bool mOk = false;
-};
-
-class Counter {
-public:
-    // Android/libc++ layout of LevelChunkBlockActorStorage:
-    //   +0   bool const mTrackPermanentlyRendered
-    //   +8   unordered_map mMap                         (40 bytes)
-    //          +8 buckets, +16 bucketCount, +24 firstNode, +32 size, +40 max_load_factor
-    //   +48  vector mVanillaRenderBlockActorComponents  (24 bytes)
-    //   +72  unordered_set mPermanentRenderingLocations (40 bytes, max_load_factor @ +104)
-    //   +112 vector mVanillaTickBlockActorComponents    (24 bytes)
-    static constexpr std::size_t kMapSizeField = 8 + 24;  // mMap +24 = size_
-    static constexpr std::size_t kStorageSize  = 136;
+    using GetChunkFn = LevelChunk* (*)(void* blockSource, const ChunkPos&);
+    using GetBlockFn = void* (*)(void* blockSource, const BlockPos&);
 
     enum class State { Calibrating, Ready, Failed };
 
-    // manualOffset >= 0 forces an offset (config "blockEntityOffset"), -1 = auto.
-    void setManualOffset(int manualOffset) {
-        if (manualOffset == mManualOffset) return;
-        mManualOffset = manualOffset;
-        reset();
+    struct Nearest {
+        bool        valid = false;
+        BlockPos    pos{};
+        std::string name;
+    };
+
+    void init(GetChunkFn getChunk, GetBlockFn getBlock) {
+        mGetChunk = getChunk;
+        mGetBlock = getBlock;
     }
 
+    void setRadius(int radius) {
+        radius = std::clamp(radius, 1, 32);
+        if (radius == mRadius) return;
+        mRadius = radius;
+        mOrder.clear();
+        mSweepActive = false;
+    }
+
+    // Level change: drop results, keep the calibrated offset.
     void reset() {
-        mState = State::Calibrating;
-        mOffset = 0;
-        mCandidates.clear();
-        mHaveCandidates = false;
-        mSamples = 0;
-        mAttempts = 0;
+        mTotal = -1;
+        mCenterCount = -1;
+        mNearest = {};
+        mSweepActive = false;
+        mCursor = 0;
     }
 
     State state() const { return mState; }
-    std::size_t offset() const { return mOffset; }
+    int   total() const { return mTotal; }              // -1 = unknown yet
+    int   chunkCount() const { return mCenterCount; }   // -1 = unknown
+    const Nearest& nearest() const { return mNearest; }
 
-    // Number of block entities in one chunk, -1 if unknown.
-    int countChunk(LevelChunk* chunk) {
-        if (!chunk) return -1;
-        if (mManualOffset >= 0 && mState != State::Ready) {
-            mOffset = static_cast<std::size_t>(mManualOffset);
-            mState = State::Ready;
-        }
-        if (mState == State::Ready) return readCount(chunk, mOffset);
-        calibrate(chunk);
-        return mState == State::Ready ? readCount(chunk, mOffset) : -1;
-    }
+    // Call once per game tick.
+    void update(void* blockSource, const Vec3& playerPos) {
+        if (!mGetChunk || !blockSource) return;
+        if (mOrder.empty()) buildOrder();
 
-    // Total over a square of chunks around `center`. Returns -1 if not usable (yet).
-    int countArea(BlockSource* source, const ChunkPos& center, int radius, int* centerCount = nullptr) {
-        if (!source) return -1;
-        if (centerCount) *centerCount = -1;
-        long total = 0;
-        bool any = false;
-        for (int dz = -radius; dz <= radius; ++dz) {
-            for (int dx = -radius; dx <= radius; ++dx) {
-                const ChunkPos pos{center.x + dx, center.z + dz};
-                const int n = countChunk(source->chunk(pos));
-                if (n < 0) continue;
-                any = true;
-                total += n;
-                if (centerCount && dx == 0 && dz == 0) *centerCount = n;
-            }
+        const ChunkPos center{static_cast<int>(std::floor(playerPos.x / 16.f)),
+                              static_cast<int>(std::floor(playerPos.z / 16.f))};
+
+        if (mState == State::Failed) {
+            if (++mFailTicks >= 400) { mFailTicks = 0; resetCalibration(); }
+            return;
         }
-        return any ? static_cast<int>(std::min<long>(total, 0x7fffffff)) : -1;
+        if (mState == State::Calibrating) {
+            calibrateStep(blockSource, center);
+            return;
+        }
+
+        // keep the "current chunk" number live (single direct read)
+        if (auto* chunk = mGetChunk(blockSource, center)) mCenterCount = readCount(chunk);
+
+        if (!mSweepActive) startSweep(center);
+        int budget = kChunksPerTick;
+        while (budget-- > 0 && mCursor < mOrder.size()) processChunk(blockSource, mOrder[mCursor++], playerPos);
+        if (mCursor >= mOrder.size()) finishSweep(blockSource);
     }
 
 private:
-    // Window (relative to the chunk object) scanned for the storage.
-    static constexpr std::size_t kScanBegin = 0x1000;
-    static constexpr std::size_t kScanEnd   = 0x1A00;
-    static constexpr int         kSamplesNeeded = 3;
-    static constexpr int         kMaxAttempts   = 400;
+    struct Offset { int dx, dz; };
 
-    static std::uint64_t u64(const std::uint8_t* base, std::size_t off) {
-        std::uint64_t v;
-        std::memcpy(&v, base + off, sizeof(v));
-        return v;
+    static constexpr int         kChunksPerTick  = 32;
+    static constexpr std::size_t kScanBegin      = 0x1000;
+    static constexpr std::size_t kScanEnd        = 0x1A00;
+    static constexpr std::size_t kBlock          = 256;
+    static constexpr int         kSamplesNeeded  = 3;
+    static constexpr int         kMaxCalibTicks  = 300;
+
+    // libc++ layout of LevelChunkBlockActorStorage:
+    //   +0   bool const mTrackPermanentlyRendered
+    //   +8   unordered_map mMap       { +8 buckets, +16 bucketCount, +24 firstNode, +32 size, +40 maxLoad(float) }
+    //   +48  vector  mVanillaRenderBlockActorComponents
+    //   +72  unordered_set mPermanentRenderingLocations (maxLoad float at +104)
+    //   +112 vector  mVanillaTickBlockActorComponents
+    static constexpr std::size_t kStorageSize   = 136;
+    static constexpr std::size_t kMapFirstNode  = 8 + 16;
+    static constexpr std::size_t kMapSize       = 8 + 24;
+    // libc++ hash node: next@0, hash@8, key(ChunkBlockPos)@16, shared_ptr@24
+    static constexpr std::size_t kNodeKey       = 16;
+
+    // ---- sweep ---------------------------------------------------------------------------
+
+    void buildOrder() {
+        mOrder.clear();
+        for (int dz = -mRadius; dz <= mRadius; ++dz)
+            for (int dx = -mRadius; dx <= mRadius; ++dx) mOrder.push_back({dx, dz});
+        std::sort(mOrder.begin(), mOrder.end(), [](const Offset& a, const Offset& b) {
+            return a.dx * a.dx + a.dz * a.dz < b.dx * b.dx + b.dz * b.dz;
+        });
     }
-    static bool isPtr(std::uint64_t v) {
-        return v >= 0x10000ull && v < (1ull << 48) && (v & 7u) == 0;
+
+    void startSweep(const ChunkPos& center) {
+        mSweepActive = true;
+        mSweepCenter = center;
+        mSweepTotal = 0;
+        mSweepAny = false;
+        mBest = {};
+        mBestD2 = std::numeric_limits<float>::max();
+        mCursor = 0;
     }
-    static bool isVector(const std::uint8_t* base, std::size_t off) {
-        const auto b = u64(base, off), e = u64(base, off + 8), c = u64(base, off + 16);
-        if (b == 0 && e == 0 && c == 0) return true;
-        return isPtr(b) && b <= e && e <= c && (e - b) < (1u << 24) && (c - b) < (1u << 24);
+
+    void processChunk(void* source, const Offset& off, const Vec3& player) {
+        const ChunkPos cp{mSweepCenter.x + off.dx, mSweepCenter.z + off.dz};
+        LevelChunk* chunk = mGetChunk(source, cp);
+        if (!chunk) return;
+        const int n = readCount(chunk);
+        if (n < 0) return;
+        mSweepAny = true;
+        mSweepTotal += n;
+        if (n == 0) return;
+
+        // horizontal distance from the player to this chunk's box: a lower bound of the real
+        // distance, so chunks that cannot beat the current best are skipped without a walk.
+        const float minX = cp.x * 16.f, maxX = minX + 16.f, minZ = cp.z * 16.f, maxZ = minZ + 16.f;
+        const float dx = player.x < minX ? minX - player.x : (player.x > maxX ? player.x - maxX : 0.f);
+        const float dz = player.z < minZ ? minZ - player.z : (player.z > maxZ ? player.z - maxZ : 0.f);
+        if (dx * dx + dz * dz >= mBestD2) return;
+        walk(chunk, n, player);
     }
-    static bool isUnorderedContainer(const std::uint8_t* base, std::size_t off) {
-        const auto buckets = u64(base, off);
-        const auto bucketCount = u64(base, off + 8);
-        const auto first = u64(base, off + 16);
-        const auto size = u64(base, off + 24);
+
+    void walk(LevelChunk* chunk, int count, const Vec3& player) {
+        const auto* base = reinterpret_cast<const std::uint8_t*>(chunk);
+        auto node = mem::u64(base + mOffset, kMapFirstNode);
+        const BlockPos min = chunk->min();
+        for (int i = 0; i < count && node; ++i) {
+            if (!mem::isPtr(node)) break;
+            const auto* p = reinterpret_cast<const std::uint8_t*>(node);
+            const int x = min.x + p[kNodeKey];
+            const int z = min.z + p[kNodeKey + 1];
+            std::int16_t ky;
+            std::memcpy(&ky, p + kNodeKey + 2, sizeof(ky));
+            const int y = min.y + ky;
+            const float ddx = x + 0.5f - player.x, ddy = y + 0.5f - player.y, ddz = z + 0.5f - player.z;
+            const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+            if (d2 < mBestD2) {
+                mBestD2 = d2;
+                mBest = {true, {x, y, z}, {}};
+                mBestMinY = min.y;
+                mBestKeyY = ky;
+            }
+            node = mem::u64(p);
+        }
+    }
+
+    void finishSweep(void* source) {
+        mSweepActive = false;
+        mCursor = 0;
+        if (mSweepAny) mTotal = mSweepTotal;
+        if (mBest.valid) {
+            resolveName(source);
+            mNearest = mBest;
+        } else {
+            mNearest = {};
+        }
+    }
+
+    // Name of the block at the nearest BE. If the key's Y is not what we assumed the block there
+    // is air, so a couple of alternatives are tried before giving up.
+    void resolveName(void* source) {
+        if (!mGetBlock) { mBest.name = "block entity"; return; }
+        const int minHeight = static_cast<BlockSource*>(source)->minHeight();
+        const int candidates[] = {mBest.pos.y, mBestKeyY, minHeight + mBestKeyY, mBestMinY + mBestKeyY};
+        for (const int y : candidates) {
+            const BlockPos pos{mBest.pos.x, y, mBest.pos.z};
+            const auto* block = static_cast<const Block*>(mGetBlock(source, pos));
+            if (!block) continue;
+            const auto* full = block->fullName();
+            if (!full || full->empty() || *full == "minecraft:air") continue;
+            mBest.pos.y = y;
+            mBest.name = *full;
+            return;
+        }
+        mBest.name = "block entity";
+    }
+
+    int readCount(LevelChunk* chunk) const {
+        std::uint64_t size;
+        std::memcpy(&size, reinterpret_cast<const std::uint8_t*>(chunk) + mOffset + kMapSize, sizeof(size));
+        return size > 1'000'000ull ? -1 : static_cast<int>(size);
+    }
+
+    // ---- calibration (once; one chunk per tick) --------------------------------------------
+
+    void resetCalibration() {
+        mState = State::Calibrating;
+        mCands.clear();
+        mHaveCands = false;
+        mSamples = 0;
+        mCalibTicks = 0;
+        mCalibCursor = 0;
+    }
+
+    static bool isVector(const std::uint8_t* b, std::size_t off) {
+        const auto s = mem::u64(b, off), e = mem::u64(b, off + 8), c = mem::u64(b, off + 16);
+        if (!s && !e && !c) return true;
+        return mem::isPtr(s) && s <= e && e <= c && (e - s) < (1u << 24) && (c - s) < (1u << 24);
+    }
+    static bool isUnordered(const std::uint8_t* b, std::size_t off) {
+        const auto buckets = mem::u64(b, off), bucketCount = mem::u64(b, off + 8);
+        const auto first = mem::u64(b, off + 16), size = mem::u64(b, off + 24);
         float maxLoad;
-        std::memcpy(&maxLoad, base + off + 32, sizeof(maxLoad));
-        if (maxLoad != 1.0f) return false;
-        if (size > 4'000'000ull || bucketCount > (1ull << 26)) return false;
-        if (size == 0) return first == 0 && (buckets == 0 ? bucketCount == 0 : isPtr(buckets));
-        return isPtr(buckets) && isPtr(first) && bucketCount > 0;
+        std::memcpy(&maxLoad, b + off + 32, sizeof(maxLoad));
+        if (maxLoad != 1.0f || size > 4'000'000ull || bucketCount > (1ull << 26)) return false;
+        if (size == 0) return first == 0 && (buckets == 0 ? bucketCount == 0 : mem::isPtr(buckets));
+        return mem::isPtr(buckets) && mem::isPtr(first) && bucketCount > 0;
     }
-    // `s` = offset of the storage inside `base` (window buffer).
-    static bool isStorageAt(const std::uint8_t* base, std::size_t s) {
-        if (base[s] > 1) return false;                       // bool const
-        return isUnorderedContainer(base, s + 8)             // mMap
-            && isVector(base, s + 48)                        // mVanillaRenderBlockActorComponents
-            && isUnorderedContainer(base, s + 72)            // mPermanentRenderingLocations
-            && isVector(base, s + 112);                      // mVanillaTickBlockActorComponents
+    static bool isStorageAt(const std::uint8_t* b, std::size_t s) {
+        return b[s] <= 1 && isUnordered(b, s + 8) && isVector(b, s + 48) &&
+               isUnordered(b, s + 72) && isVector(b, s + 112);
+    }
+
+    void calibrateStep(void* source, const ChunkPos& center) {
+        if (++mCalibTicks > kMaxCalibTicks) { mState = State::Failed; return; }
+        // first loaded chunk (nearest first) that we have not used yet
+        LevelChunk* chunk = nullptr;
+        for (int tries = 0; tries < 12 && !chunk; ++tries) {
+            const auto& o = mOrder[mCalibCursor++ % mOrder.size()];
+            chunk = mGetChunk(source, {center.x + o.dx, center.z + o.dz});
+        }
+        if (chunk) calibrate(chunk);
     }
 
     void calibrate(LevelChunk* chunk) {
-        if (++mAttempts > kMaxAttempts) { mState = State::Failed; return; }
-
         std::vector<std::uint8_t> window(kScanEnd - kScanBegin);
-        const auto* base = reinterpret_cast<const std::uint8_t*>(chunk) + kScanBegin;
-        // read in blocks so a partially mapped tail does not make the whole scan fail
         std::vector<bool> blockOk(window.size() / kBlock, false);
+        const auto* base = reinterpret_cast<const std::uint8_t*>(chunk) + kScanBegin;
         for (std::size_t i = 0; i < blockOk.size(); ++i)
-            blockOk[i] = mReader.read(base + i * kBlock, window.data() + i * kBlock, kBlock);
+            blockOk[i] = mem::reader().read(base + i * kBlock, window.data() + i * kBlock, kBlock);
 
         std::vector<std::size_t> found;
         for (std::size_t rel = 0; rel + kStorageSize <= window.size(); rel += 8) {
-            const auto first = rel / kBlock, last = (rel + kStorageSize - 1) / kBlock;
             bool ok = true;
-            for (auto b = first; b <= last && ok; ++b) ok = blockOk[b];
+            for (auto b = rel / kBlock; b <= (rel + kStorageSize - 1) / kBlock && ok; ++b) ok = blockOk[b];
             if (ok && isStorageAt(window.data(), rel)) found.push_back(kScanBegin + rel);
         }
         if (found.empty()) return;
 
-        if (!mHaveCandidates) {
-            mCandidates = found;
-            mHaveCandidates = true;
-            mSamples = 1;
+        if (!mHaveCands) {
+            mCands = found; mHaveCands = true; mSamples = 1;
         } else {
             std::vector<std::size_t> both;
-            std::set_intersection(mCandidates.begin(), mCandidates.end(), found.begin(), found.end(),
-                                  std::back_inserter(both));
-            if (both.empty()) { mCandidates = found; mSamples = 1; }
-            else { mCandidates = std::move(both); ++mSamples; }
+            std::set_intersection(mCands.begin(), mCands.end(), found.begin(), found.end(), std::back_inserter(both));
+            if (both.empty()) { mCands = found; mSamples = 1; }
+            else { mCands = std::move(both); ++mSamples; }
         }
-
-        if (mSamples >= kSamplesNeeded && mCandidates.size() == 1) {
-            mOffset = mCandidates.front();
-            mState = State::Ready;
-        }
+        const bool unique = mCands.size() == 1 && mSamples >= kSamplesNeeded;
+        const bool settled = mSamples >= 2 * kSamplesNeeded;   // several candidates: lowest wins
+        if (unique || settled) { mOffset = mCands.front(); mState = State::Ready; }
     }
 
-    int readCount(LevelChunk* chunk, std::size_t offset) {
-        std::uint64_t size = 0;
-        const auto* address = reinterpret_cast<const std::uint8_t*>(chunk) + offset + kMapSizeField;
-        if (!mReader.read(address, &size, sizeof(size)) || size > 4'000'000ull) return -1;
-        return static_cast<int>(size);
-    }
+    // ---- data ------------------------------------------------------------------------------
 
-    static constexpr std::size_t kBlock = 256;
+    GetChunkFn mGetChunk = nullptr;
+    GetBlockFn mGetBlock = nullptr;
 
-    SafeReader               mReader;
-    State                    mState = State::Calibrating;
-    std::size_t              mOffset = 0;
-    int                      mManualOffset = -1;
-    std::vector<std::size_t> mCandidates;
-    bool                     mHaveCandidates = false;
-    int                      mSamples = 0;
-    int                      mAttempts = 0;
+    State       mState = State::Calibrating;
+    std::size_t mOffset = 0;
+    std::vector<std::size_t> mCands;
+    bool        mHaveCands = false;
+    int         mSamples = 0, mCalibTicks = 0, mFailTicks = 0;
+    std::size_t mCalibCursor = 0;
+
+    int                 mRadius = 16;
+    std::vector<Offset> mOrder;
+
+    bool        mSweepActive = false;
+    std::size_t mCursor = 0;
+    ChunkPos    mSweepCenter{};
+    int         mSweepTotal = 0;
+    bool        mSweepAny = false;
+    Nearest     mBest;
+    float       mBestD2 = std::numeric_limits<float>::max();
+    int         mBestMinY = 0, mBestKeyY = 0;
+
+    int     mTotal = -1, mCenterCount = -1;
+    Nearest mNearest;
 };
 
 }  // namespace bedrocktools::sdk::blockentity
